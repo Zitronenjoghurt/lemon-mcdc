@@ -240,7 +240,7 @@ impl LineParser {
     fn new() -> Self {
         Self {
             ansi: Regex::new(r"\x1b\[[0-9;]*m").unwrap(),
-           body: Regex::new(r"/INFO\]: (?:System chat: )?(.+)$").unwrap(),
+            body: Regex::new(r"/INFO\](?: \[[^\]]*/[^\]]*\])?: (?:System chat: )?(.+)$").unwrap(),
             chat: Regex::new(r"^(?:\[Not Secure\] )?<(\w{1,16})> (.+)$").unwrap(),
             emote: Regex::new(r"^(?:\[Not Secure\] )?\* (\w{1,16}) (.+)$").unwrap(),
             announcement: Regex::new(r"^(?:\[Not Secure\] )?\[(\w{1,16})\] (.+)$").unwrap(),
@@ -591,5 +591,42 @@ mod tests {
             parse(line, &["Steve"]),
             Some(Event::Death { player, .. }) if player == "Steve"
         ));
+    }
+
+    #[test]
+    fn neoforge_logger_names() {
+        assert_eq!(
+            parse(
+                "[06Dec2026 11:57:42.753] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Steve joined the game",
+                &[]
+            ),
+            Some(Event::Join {
+                player: "Steve".into()
+            })
+        );
+        assert_eq!(
+            parse(
+                "[06Dec2026 11:58:55.024] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: <Steve> hi",
+                &[]
+            ),
+            Some(Event::Chat {
+                player: "Steve".into(),
+                message: "hi".into()
+            })
+        );
+        assert_eq!(
+            parse(
+                r#"[06Dec2026 11:54:23.921] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Done (1.072s)! For help, type "help""#,
+                &[]
+            ),
+            Some(Event::ServerStarted)
+        );
+        assert_eq!(
+            parse(
+                "[05Dec2026 12:11:21.184] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Stopping server",
+                &[]
+            ),
+            Some(Event::ServerStopping)
+        );
     }
 }
