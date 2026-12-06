@@ -73,6 +73,10 @@ services:
       RCON_PORT: "25575"
       RCON_PASSWORD: "YOUR_RCON_PASSWORD"
       MC_LOG_PATH: "/data/logs/latest.log"
+      # Optional, where player heads come from, first one that works wins (default visage,mineatar,minotar)
+      AVATAR_PROVIDERS: "visage,mineatar,minotar"
+      # Optional, for the player uuids visage and mineatar need (default: usercache.json next to logs/)
+      MC_USERCACHE_PATH: "/data/usercache.json"
       RUST_LOG: "debug,h2=info,hyper=info,rustls=info"
     volumes:
       - ./data:/data:ro

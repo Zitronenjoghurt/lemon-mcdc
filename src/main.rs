@@ -6,6 +6,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+mod avatar;
 mod config;
 mod events;
 mod log_watcher;

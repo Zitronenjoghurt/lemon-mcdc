@@ -1,3 +1,4 @@
+use crate::avatar::Avatars;
 use crate::config::Config;
 use regex::Regex;
 use serenity::all::{CreateAllowedMentions, ExecuteWebhook, Http, Webhook};
@@ -29,11 +30,25 @@ pub async fn watch_logs(http: Arc<Http>, config: Arc<Config>) {
     };
 
     let parser = LineParser::new();
+    let avatars = Avatars::new(
+        config.avatar_providers.clone(),
+        config.mc_usercache_path.clone(),
+    );
     let mut online = online_players(&config).await;
     let mut from_start = false;
 
     loop {
-        match watch_loop(log_path, from_start, &parser, &mut online, &webhook, &http).await {
+        match watch_loop(
+            log_path,
+            from_start,
+            &parser,
+            &mut online,
+            &avatars,
+            &webhook,
+            &http,
+        )
+        .await
+        {
             Ok(()) => {
                 online.clear();
                 from_start = true;
@@ -51,6 +66,7 @@ async fn watch_loop(
     from_start: bool,
     parser: &LineParser,
     online: &mut HashSet<String>,
+    avatars: &Avatars,
     webhook: &Webhook,
     http: &Http,
 ) -> anyhow::Result<()> {
@@ -100,12 +116,22 @@ async fn watch_loop(
             _ => {}
         }
         let (username, avatar, content) = event.into_message();
+        let avatar = match avatar {
+            Some(Avatar::Player(player)) => avatars.url(&player).await,
+            Some(Avatar::Fixed(url)) => Some(url.to_string()),
+            None => None,
+        };
         send(webhook, http, &username, avatar.as_deref(), &content).await;
     }
 }
 
 const VILLAGER_AVATAR: &str = "https://minotar.net/helm/MHF_Villager/128";
 const SERVER_NAME: &str = "Server";
+
+enum Avatar {
+    Player(String),
+    Fixed(&'static str),
+}
 
 #[derive(Debug, PartialEq)]
 enum Event {
@@ -150,37 +176,37 @@ enum Event {
 }
 
 impl Event {
-    fn into_message(self) -> (String, Option<String>, String) {
+    fn into_message(self) -> (String, Option<Avatar>, String) {
         match self {
             Event::Chat { player, message } => {
-                let avatar = player_avatar(&player);
+                let avatar = Avatar::Player(player.clone());
                 (player, Some(avatar), message)
             }
             Event::Emote { player, action } => {
-                let avatar = player_avatar(&player);
+                let avatar = Avatar::Player(player.clone());
                 (player, Some(avatar), format!("*{action}*"))
             }
             Event::Announcement { sender, message } => {
-                let avatar = (sender != SERVER_NAME).then(|| player_avatar(&sender));
+                let avatar = (sender != SERVER_NAME).then(|| Avatar::Player(sender.clone()));
                 (sender, avatar, format!("📢 **{message}**"))
             }
             Event::Join { player } => {
-                let avatar = player_avatar(&player);
+                let avatar = Avatar::Player(player.clone());
                 (player, Some(avatar), "🟢 **`Joined the game`**".to_string())
             }
             Event::Leave { player } => {
-                let avatar = player_avatar(&player);
+                let avatar = Avatar::Player(player.clone());
                 (player, Some(avatar), "🔴 **`Left the game`**".to_string())
             }
             Event::Advancement {
                 player,
                 advancement,
             } => {
-                let avatar = player_avatar(&player);
+                let avatar = Avatar::Player(player.clone());
                 (player, Some(avatar), format!("🏆 **`{advancement}`**"))
             }
             Event::Death { player, message } => {
-                let avatar = player_avatar(&player);
+                let avatar = Avatar::Player(player.clone());
                 (player, Some(avatar), format!("☠️ **`{message}`**"))
             }
             Event::VillagerDeath {
@@ -189,7 +215,7 @@ impl Event {
                 pos: (x, y, z),
             } => (
                 name,
-                Some(VILLAGER_AVATAR.to_string()),
+                Some(Avatar::Fixed(VILLAGER_AVATAR)),
                 format!("⚰️ **`{message}`** at `{x} {y} {z}`"),
             ),
             Event::NamedEntityDeath {
@@ -197,7 +223,7 @@ impl Event {
                 name,
                 message,
             } => {
-                let avatar = (kind == "WanderingTrader").then(|| VILLAGER_AVATAR.to_string());
+                let avatar = (kind == "WanderingTrader").then_some(Avatar::Fixed(VILLAGER_AVATAR));
                 (name, avatar, format!("⚰️ **`{message}`**"))
             }
             Event::ServerStarted => (
@@ -212,10 +238,6 @@ impl Event {
             ),
         }
     }
-}
-
-fn player_avatar(player: &str) -> String {
-    format!("https://minotar.net/helm/{player}/128")
 }
 
 struct LineParser {
