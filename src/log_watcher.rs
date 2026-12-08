@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs::File;
-use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader, SeekFrom};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader, SeekFrom};
 use tracing::{error, info, warn};
 
 pub async fn watch_logs(http: Arc<Http>, config: Arc<Config>) {
@@ -74,7 +74,13 @@ async fn watch_loop(
     let inode = file.metadata().await?.ino();
     let mut reader = BufReader::new(file);
     if !from_start {
-        reader.seek(SeekFrom::End(0)).await?;
+        let mut seen = Vec::new();
+        reader.read_to_end(&mut seen).await?;
+        let complete = seen.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        for (player, account) in accounts_in(&String::from_utf8_lossy(&seen[..complete]), parser) {
+            avatars.set_account(&player, account).await;
+        }
+        reader.seek(SeekFrom::Start(complete as u64)).await?;
     }
 
     let mut last_pos = reader.stream_position().await?;
@@ -392,6 +398,21 @@ impl LineParser {
         let body = self.body.captures(&line)?.get(1)?.as_str();
         Some(self.login.captures(body)?[1].to_string())
     }
+}
+
+/// The account behind each join in lines written before the bot started, so players who
+/// were already online with a nickname still get their account's head.
+fn accounts_in(log: &str, parser: &LineParser) -> Vec<(String, Option<String>)> {
+    let mut last_login = None;
+    let mut accounts = Vec::new();
+    for line in log.lines() {
+        if let Some(account) = parser.login(line) {
+            last_login = Some(account);
+        } else if let Some(Event::Join { player }) = parser.parse(line, &HashSet::new()) {
+            accounts.push((player, last_login.take()));
+        }
+    }
+    accounts
 }
 
 /// The longest online name the text starts with, and the text after it.
@@ -768,6 +789,30 @@ mod tests {
         assert_eq!(
             parser.login("[12:00:00] [Server thread/INFO]: <Steve> logged in with entity id 3 at"),
             None
+        );
+    }
+
+    #[test]
+    fn accounts_from_lines_already_in_the_log() {
+        let log = "\
+[08Dec2026 16:30:17.104] [Server thread/INFO] [net.minecraft.server.players.PlayerList/]: Gaming101_[/10.100.0.1:51234] logged in with entity id 4242 at (1.5, 64.0, 2.5)
+[08Dec2026 16:30:17.247] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Ghost of Achilles joined the game
+[08Dec2026 16:31:02.000] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: <Ghost of Achilles> hi
+[08Dec2026 17:36:34.100] [Server thread/INFO] [net.minecraft.server.players.PlayerList/]: xfirekingx123[/10.100.0.1:40000] logged in with entity id 5000 at (0.5, 64.0, 0.5)
+[08Dec2026 17:36:34.291] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: xfirekingx123 joined the game
+";
+        assert_eq!(
+            accounts_in(log, &LineParser::new()),
+            vec![
+                (
+                    "Ghost of Achilles".to_string(),
+                    Some("Gaming101_".to_string())
+                ),
+                (
+                    "xfirekingx123".to_string(),
+                    Some("xfirekingx123".to_string())
+                ),
+            ]
         );
     }
 }
