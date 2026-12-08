@@ -79,6 +79,7 @@ async fn watch_loop(
 
     let mut last_pos = reader.stream_position().await?;
     let mut line = String::new();
+    let mut last_login = None;
 
     loop {
         line.clear();
@@ -103,12 +104,17 @@ async fn watch_loop(
 
         last_pos = reader.stream_position().await?;
 
+        if let Some(account) = parser.login(line.trim_end()) {
+            last_login = Some(account);
+            continue;
+        }
         let Some(event) = parser.parse(line.trim_end(), online) else {
             continue;
         };
         match &event {
             Event::Join { player } => {
                 online.insert(player.clone());
+                avatars.set_account(player, last_login.take()).await;
             }
             Event::Leave { player } => {
                 online.remove(player);
@@ -243,6 +249,7 @@ impl Event {
 struct LineParser {
     ansi: Regex,
     body: Regex,
+    login: Regex,
     chat: Regex,
     emote: Regex,
     announcement: Regex,
@@ -258,27 +265,33 @@ struct LineParser {
 
 const ENTITY: &str = r"(\w+)\['(.*)'/\d+, l='[^']*', x=(-?\d+)[.,]\d+, y=(-?\d+)[.,]\d+, z=(-?\d+)[.,]\d+(?:, removed=\w+)?\]";
 
+// Display names, so nicknames with spaces too
+const NAME: &str = r"[^\s<>\[\]](?:[^<>\[\]]{0,30}?[^\s<>\[\]])?";
+
 impl LineParser {
     fn new() -> Self {
         Self {
             ansi: Regex::new(r"\x1b\[[0-9;]*m").unwrap(),
             body: Regex::new(r"/INFO\](?: \[[^\]]*/[^\]]*\])?: (?:System chat: )?(.+)$").unwrap(),
-            chat: Regex::new(r"^(?:\[Not Secure\] )?<(\w{1,16})> (.+)$").unwrap(),
-            emote: Regex::new(r"^(?:\[Not Secure\] )?\* (\w{1,16}) (.+)$").unwrap(),
-            announcement: Regex::new(r"^(?:\[Not Secure\] )?\[(\w{1,16})\] (.+)$").unwrap(),
-            join: Regex::new(r"^(\w{1,16})(?: \(formerly known as \w+\))? joined the game$")
+            login: Regex::new(r"^(\w{1,16})\[[^\]]*\] logged in with entity id \d+ at ").unwrap(),
+            chat: Regex::new(&format!(r"^(?:\[Not Secure\] )?<({NAME})> (.+)$")).unwrap(),
+            emote: Regex::new(r"^(?:\[Not Secure\] )?\* (.+)$").unwrap(),
+            announcement: Regex::new(&format!(r"^(?:\[Not Secure\] )?\[({NAME})\] (.+)$"))
                 .unwrap(),
-            leave: Regex::new(r"^(\w{1,16}) left the game$").unwrap(),
-            advancement: Regex::new(
-                r"^(\w{1,16}) has (?:made the advancement|completed the challenge|reached the goal) \[(.+)\]$",
+            join: Regex::new(&format!(
+                r"^({NAME})(?: \(formerly known as \w+\))? joined the game$"
+            ))
+            .unwrap(),
+            leave: Regex::new(&format!(r"^({NAME}) left the game$")).unwrap(),
+            advancement: Regex::new(&format!(
+                r"^({NAME}) has (?:made the advancement|completed the challenge|reached the goal) \[(.+)\]$",
+            ))
+            .unwrap(),
+            death: Regex::new(
+                r"^(?:was|died|fell|drowned|burned|tried|hit|walked|went|experienced|blew|starved|withered|discovered|froze|suffocated|didn't|left the confines)\b",
             )
             .unwrap(),
-             death: Regex::new(
-                r"^(\w{1,16}) (?:was|died|fell|drowned|burned|tried|hit|walked|went|experienced|blew|starved|withered|discovered|froze|suffocated|didn't|left the confines)\b",
-            )
-            .unwrap(),
-            lava_death: Regex::new(r"^\w{1,16} showed (\w{1,16}) that not just the floor is lava")
-                .unwrap(),
+            lava_death: Regex::new(r"^.+? showed (.+) that not just the floor is lava").unwrap(),
             villager_death: Regex::new(&format!(r"^Villager {ENTITY} died, message: '(.+)'$"))
                 .unwrap(),
             named_entity_death: Regex::new(&format!(r"^Named entity {ENTITY} died: (.+)$")).unwrap(),
@@ -339,31 +352,32 @@ impl LineParser {
             return Some(Event::ServerStarted);
         }
 
-        let is_online = |name: &str| online.contains(name);
         if let Some(caps) = self.emote.captures(body)
-            && is_online(&caps[1])
+            && let Some((player, action)) = online_prefix(online, &caps[1])
         {
             return Some(Event::Emote {
-                player: caps[1].to_string(),
-                action: caps[2].to_string(),
+                player: player.to_string(),
+                action: action.to_string(),
             });
         }
         if let Some(caps) = self.announcement.captures(body)
-            && (&caps[1] == SERVER_NAME || is_online(&caps[1]))
+            && (&caps[1] == SERVER_NAME || online.contains(&caps[1]))
         {
             return Some(Event::Announcement {
                 sender: caps[1].to_string(),
                 message: caps[2].to_string(),
             });
         }
-        let victim = self
-            .death
-            .captures(body)
-            .or_else(|| self.lava_death.captures(body))
-            .map(|caps| caps[1].to_string());
-        if let Some(victim) = victim
-            && is_online(&victim)
-        {
+        let victim = online_prefix(online, body)
+            .filter(|(_, rest)| self.death.is_match(rest))
+            .map(|(player, _)| player.to_string())
+            .or_else(|| {
+                self.lava_death
+                    .captures(body)
+                    .map(|caps| caps[1].to_string())
+                    .filter(|victim| online.contains(victim))
+            });
+        if let Some(victim) = victim {
             return Some(Event::Death {
                 player: victim,
                 message: body.to_string(),
@@ -371,6 +385,24 @@ impl LineParser {
         }
         None
     }
+
+    /// The account name from the line logged right before a player's join message.
+    fn login(&self, line: &str) -> Option<String> {
+        let line = self.ansi.replace_all(line, "");
+        let body = self.body.captures(&line)?.get(1)?.as_str();
+        Some(self.login.captures(body)?[1].to_string())
+    }
+}
+
+/// The longest online name the text starts with, and the text after it.
+fn online_prefix<'a>(online: &'a HashSet<String>, text: &'a str) -> Option<(&'a str, &'a str)> {
+    online
+        .iter()
+        .filter_map(|name| {
+            let rest = text.strip_prefix(name.as_str())?.strip_prefix(' ')?;
+            Some((name.as_str(), rest))
+        })
+        .max_by_key(|(name, _)| name.len())
 }
 
 async fn online_players(config: &Config) -> HashSet<String> {
@@ -649,6 +681,93 @@ mod tests {
                 &[]
             ),
             Some(Event::ServerStopping)
+        );
+    }
+
+    #[test]
+    fn nicknames_with_spaces() {
+        let prefix = "[08Dec2026 00:53:49.752] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: ";
+        let nick = &["Ghost of Achilles", "Steve"];
+        assert_eq!(
+            parse(&format!("{prefix}<Ghost of Achilles> hello there"), &[]),
+            Some(Event::Chat {
+                player: "Ghost of Achilles".into(),
+                message: "hello there".into()
+            })
+        );
+        assert_eq!(
+            parse(&format!("{prefix}Ghost of Achilles joined the game"), &[]),
+            Some(Event::Join {
+                player: "Ghost of Achilles".into()
+            })
+        );
+        assert_eq!(
+            parse(&format!("{prefix}Ghost of Achilles left the game"), &[]),
+            Some(Event::Leave {
+                player: "Ghost of Achilles".into()
+            })
+        );
+        assert_eq!(
+            parse(
+                &format!("{prefix}Ghost of Achilles has made the advancement [Enchanter]"),
+                &[]
+            ),
+            Some(Event::Advancement {
+                player: "Ghost of Achilles".into(),
+                advancement: "Enchanter".into()
+            })
+        );
+        assert_eq!(
+            parse(
+                &format!("{prefix}Ghost of Achilles was slain by Zombie"),
+                nick
+            ),
+            Some(Event::Death {
+                player: "Ghost of Achilles".into(),
+                message: "Ghost of Achilles was slain by Zombie".into()
+            })
+        );
+        assert_eq!(
+            parse(&format!("{prefix}* Ghost of Achilles waves"), nick),
+            Some(Event::Emote {
+                player: "Ghost of Achilles".into(),
+                action: "waves".into()
+            })
+        );
+        assert!(matches!(
+            parse(
+                &format!("{prefix}Steve showed Ghost of Achilles that not just the floor is lava"),
+                nick
+            ),
+            Some(Event::Death { player, .. }) if player == "Ghost of Achilles"
+        ));
+    }
+
+    #[test]
+    fn renamed_player_still_joins_under_the_name() {
+        assert_eq!(
+            parse(
+                "[12:00:00] [Server thread/INFO]: Steve (formerly known as Alex) joined the game",
+                &[]
+            ),
+            Some(Event::Join {
+                player: "Steve".into()
+            })
+        );
+    }
+
+    #[test]
+    fn account_name_from_login_line() {
+        let parser = LineParser::new();
+        assert_eq!(
+            parser
+                .login("[07Dec2026 18:57:53.671] [Server thread/INFO] [net.minecraft.server.players.PlayerList/]: xfirekingx123[/10.100.0.1:39322] logged in with entity id 9084 at (-63.5, -18.0, 37.5)")
+                .as_deref(),
+            Some("xfirekingx123")
+        );
+        assert_eq!(
+            parser.login("[12:00:00] [Server thread/INFO]: <Steve> logged in with entity id 3 at"),
+            None
         );
     }
 }

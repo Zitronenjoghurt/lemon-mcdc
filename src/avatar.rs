@@ -55,6 +55,7 @@ pub struct Avatars {
     usercache_path: PathBuf,
     client: reqwest::Client,
     cache: Mutex<HashMap<String, (String, Instant)>>,
+    accounts: Mutex<HashMap<String, String>>,
 }
 
 impl Avatars {
@@ -69,12 +70,32 @@ impl Avatars {
             usercache_path,
             client,
             cache: Mutex::new(HashMap::new()),
+            accounts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Remembers which account a nickname belongs to, from the login line before its join.
+    pub async fn set_account(&self, player: &str, account: Option<String>) {
+        let mut accounts = self.accounts.lock().await;
+        match account {
+            Some(account) if account != player => {
+                accounts.insert(player.to_string(), account);
+            }
+            _ => {
+                accounts.remove(player);
+            }
         }
     }
 
     /// The first provider that serves an image for this player. Discord fetches the url
     /// itself, so it's checked here first to be able to fall back to the next one.
     pub async fn url(&self, player: &str) -> Option<String> {
+        let account = self.accounts.lock().await.get(player).cloned();
+        let player = account.as_deref().unwrap_or(player);
+        if !is_username(player) {
+            debug!("No avatar for {player}, not an account name");
+            return None;
+        }
         if let Some((url, at)) = self.cache.lock().await.get(player)
             && at.elapsed() < CACHE_TTL
         {
@@ -126,6 +147,10 @@ impl Avatars {
     }
 }
 
+fn is_username(name: &str) -> bool {
+    (1..=16).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn find_uuid(usercache: &[u8], player: &str) -> Option<String> {
     let entries: Vec<UserCacheEntry> = serde_json::from_slice(usercache).ok()?;
     entries
@@ -156,6 +181,13 @@ mod tests {
         );
         assert_eq!(find_uuid(usercache, "Steve"), None);
         assert_eq!(find_uuid(b"not json", "lavaclara"), None);
+    }
+
+    #[test]
+    fn nicknames_are_not_account_names() {
+        assert!(is_username("xfirekingx123"));
+        assert!(!is_username("Ghost of Achilles"));
+        assert!(!is_username(""));
     }
 
     #[test]
